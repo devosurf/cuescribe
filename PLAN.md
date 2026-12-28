@@ -292,8 +292,9 @@ Behavior:
 - Automatically attach configured browser cookies to every YouTube call.
 - Do not attach cookies to non-YouTube URLs by default.
 - Non-interactive setup leaves cookies disabled unless a browser/profile is explicitly provided.
-- `--require-cookies` makes setup and doctor strict: cookies must be enabled and validated.
-- `doctor --fix` can repair cookie configuration interactively after consent.
+- `setup --require-cookies` and `doctor --strict` require cookies to be enabled and validated.
+- `doctor --fix` (also `doctor fix`) can repair cookie configuration interactively after consent. If enabled cookies fail validation, users can explicitly disable them unless `--strict` is set.
+- Report Chrome profile discovery access errors instead of treating unreadable browser data as an empty profile list. Preserve cookie validation errors in `doctor`; macOS permissions must be granted outside Cuescribe.
 
 `yt-dlp` cookie syntax supports:
 

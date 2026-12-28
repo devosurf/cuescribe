@@ -197,4 +197,25 @@ Config lives at `~/.config/cuescribe/config.toml`, install state at `~/.local/st
 
 Interactive setup asks for consent before enabling YouTube browser cookies, validates cookie access, prefers the macOS default browser when supported, and lists Chrome profiles when more than one is available. Non-interactive setup leaves cookies disabled unless `--cookies-browser` is passed; use `--require-cookies` to fail setup when cookie access cannot be validated.
 
+`cuescribe doctor fix` and `cuescribe doctor --fix` start the same interactive
+repair. If cookie access fails, enter `y` to choose a browser and profile.
+A failed setup leaves your saved settings unchanged. For public videos, type
+`disable` at the repair prompt to turn cookies off instead. `--strict` requires
+working cookies and doesn't offer that option.
+
+If yt-dlp reports `could not find chrome cookies database`, the database may be
+inaccessible rather than missing. For macOS permission failures, enable the app
+running Cuescribe (Terminal, iTerm, or your IDE) in **System Settings → Privacy &
+Security → Full Disk Access**, then quit and reopen that app. Rerun
+`cuescribe setup cookies --browser chrome` to discover profiles automatically;
+if several profiles exist, select one from the list. `doctor --fix` cannot grant
+macOS permissions.
+
+Only for a custom profile location, open `chrome://version` in the Chrome
+profile you use for YouTube and copy **Profile Path**. Pass that exact path to
+`cuescribe setup cookies --browser chrome --profile "/actual/profile/path"`.
+Use `cuescribe doctor --debug` for detailed validation diagnostics. To turn
+cookies off outside doctor, run `cuescribe setup cookies --disable`. Videos
+requiring authentication still need usable cookies.
+
 Downloads show human-readable progress bars, and transcript runs print concise status for metadata, download, normalization, transcription, and output steps.

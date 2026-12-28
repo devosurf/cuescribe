@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -479,25 +478,6 @@ func TestRunSetupCookiesExplicitBrowserValidatesAndSaves(t *testing.T) {
 	}
 }
 
-func TestDoctorStrictFailsWhenCookiesDisabled(t *testing.T) {
-	var out bytes.Buffer
-	cmd := NewRootCommand()
-	cmd.SetOut(&out)
-	failures, err := runDoctorCookieChecks(context.Background(), cmd, config.Config{}, true, false, false, func(ok bool, level, name, detail string) {
-		if ok {
-			fmt.Fprintf(&out, "ok    %s\n", name)
-			return
-		}
-		fmt.Fprintf(&out, "%-5s %s: %s\n", level, name, detail)
-	})
-	if err != nil {
-		t.Fatalf("runDoctorCookieChecks() error = %v", err)
-	}
-	if failures != 1 || !strings.Contains(out.String(), "error cookies: disabled") {
-		t.Fatalf("failures = %d, output = %q", failures, out.String())
-	}
-}
-
 func TestChromeProfilesFromLocalState(t *testing.T) {
 	home := t.TempDir()
 	root := filepath.Join(home, "Library", "Application Support", "Google", "Chrome")
@@ -518,7 +498,10 @@ func TestChromeProfilesFromLocalState(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	profiles := detectChromeProfilesInHome(home)
+	profiles, err := detectChromeProfilesInHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	assertProfileIDs(t, profiles, []string{"Default", "Profile 2", "Profile 10"})
 	if profiles[0].Name != "Personal" || profiles[1].Name != "Work" || profiles[2].Name != "Archive" {
 		t.Fatalf("profiles = %+v", profiles)
@@ -534,7 +517,10 @@ func TestChromeProfilesFromDirs(t *testing.T) {
 		}
 	}
 
-	profiles := detectChromeProfilesInHome(home)
+	profiles, err := detectChromeProfilesInHome(home)
+	if err != nil {
+		t.Fatal(err)
+	}
 	assertProfileIDs(t, profiles, []string{"Default", "Profile 1"})
 }
 

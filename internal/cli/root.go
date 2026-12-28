@@ -28,6 +28,7 @@ import (
 	"github.com/devosurf/cuescribe/internal/version"
 	"github.com/devosurf/cuescribe/internal/ytdlp"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 type rootOptions struct {
@@ -683,12 +684,12 @@ func ensureSummaryModel(ctx context.Context, cmd *cobra.Command, cfg *config.Con
 }
 
 type cookieSetupOptions struct {
-	Browser       string
-	Profile       string
-	Disable       bool
-	Require       bool
-	Prompt        bool
-	AssumeConsent bool
+	Browser     string
+	Profile     string
+	Disable     bool
+	Require     bool
+	Prompt      bool
+	RepairInput *bufio.Reader // doctor has already asked for consent
 }
 
 func runSetupCookies(ctx context.Context, cmd *cobra.Command, opts cookieSetupOptions) error {
@@ -711,12 +712,15 @@ func runSetupCookies(ctx context.Context, cmd *cobra.Command, opts cookieSetupOp
 		}
 		profile := opts.Profile
 		if browser == "chrome" && profile == "" && opts.Prompt && isInteractiveInput(cmd) {
-			profile = promptChromeProfile(cmd, bufio.NewReader(cmd.InOrStdin()))
+			profile, err = promptChromeProfile(cmd, bufio.NewReader(cmd.InOrStdin()))
+			if err != nil {
+				return err
+			}
 		}
 		cfg.Cookies.Enabled = true
 		cfg.Cookies.Browser = browser
 		cfg.Cookies.Profile = profile
-	} else if opts.AssumeConsent || (opts.Prompt && isInteractiveInput(cmd)) {
+	} else if opts.RepairInput != nil || (opts.Prompt && isInteractiveInput(cmd)) {
 		detected := detectBrowsers()
 		defaultBrowser := detectDefaultBrowser()
 		detected = mergeDetectedDefaultBrowser(detected, defaultBrowser)
@@ -731,8 +735,9 @@ func runSetupCookies(ctx context.Context, cmd *cobra.Command, opts cookieSetupOp
 		if containsString(detected, defaultBrowser) {
 			fmt.Fprintf(cmd.OutOrStdout(), "default browser: %s\n", defaultBrowser)
 		}
-		reader := bufio.NewReader(cmd.InOrStdin())
-		if !opts.AssumeConsent {
+		reader := opts.RepairInput
+		if reader == nil {
+			reader = bufio.NewReader(cmd.InOrStdin())
 			fmt.Fprint(cmd.OutOrStdout(), "enable YouTube browser cookies? [Y/n] ")
 			answer, _ := reader.ReadString('\n')
 			answer = strings.TrimSpace(strings.ToLower(answer))
@@ -759,7 +764,10 @@ func runSetupCookies(ctx context.Context, cmd *cobra.Command, opts cookieSetupOp
 		}
 		profile := ""
 		if browser == "chrome" {
-			profile = promptChromeProfile(cmd, reader)
+			profile, err = promptChromeProfile(cmd, reader)
+			if err != nil {
+				return err
+			}
 		} else {
 			profile = promptOptionalProfile(cmd, reader)
 		}
@@ -771,7 +779,7 @@ func runSetupCookies(ctx context.Context, cmd *cobra.Command, opts cookieSetupOp
 			return fmt.Errorf("Error: YouTube browser cookies are required in non-interactive setup.\nFix: pass --cookies-browser and, for Chrome, --cookies-profile; or rerun without --require-cookies")
 		}
 		fmt.Fprintln(cmd.OutOrStdout(), "warn  cookies: disabled")
-		fmt.Fprintln(cmd.OutOrStdout(), "enable with: cuescribe setup cookies --browser chrome --profile Default")
+		fmt.Fprintln(cmd.OutOrStdout(), "enable with: cuescribe setup cookies")
 		return config.Save(paths.ConfigFile, cfg)
 	}
 	if cfg.Cookies.Enabled {
@@ -786,12 +794,14 @@ func runSetupCookies(ctx context.Context, cmd *cobra.Command, opts cookieSetupOp
 	return nil
 }
 
+var errCookiesDisabled = errors.New("disabled; run cuescribe setup cookies to enable")
+
 func validateYouTubeCookieAccess(ctx context.Context, cmd *cobra.Command, cookies config.CookieConfig, debug bool) error {
 	if !cookies.Enabled {
-		return fmt.Errorf("Error: YouTube browser cookies are disabled.\nFix: run cuescribe setup cookies --browser chrome --profile Default")
+		return errCookiesDisabled
 	}
 	if strings.TrimSpace(cookies.Browser) == "" {
-		return fmt.Errorf("Error: browser is required when cookies are enabled.\nFix: run cuescribe setup cookies --browser chrome --profile Default")
+		return errors.New("browser is required when cookies are enabled.\nFix: run cuescribe setup cookies")
 	}
 	if !runner.LookPath("yt-dlp") {
 		return fmt.Errorf("Error: yt-dlp is missing.\nFix: brew install yt-dlp")
@@ -805,9 +815,34 @@ func validateYouTubeCookieAccess(ctx context.Context, cmd *cobra.Command, cookie
 		fmt.Fprintf(cmd.ErrOrStderr(), "debug: validating YouTube cookie access %q\n", cookies.YTDLPCookieArgs())
 	}
 	if _, err := (runner.ExecRunner{Verbose: debug, Stderr: cmd.ErrOrStderr()}).Run(ctx, "yt-dlp", args...); err != nil {
-		return fmt.Errorf("Error: YouTube cookie access failed.\nFix: grant terminal/browser profile access, close the browser if needed, or rerun cuescribe setup cookies --browser chrome --profile Default.\n\n%w", err)
+		if ctx.Err() != nil {
+			return fmt.Errorf("YouTube validation failed: %w", ctx.Err())
+		}
+		return &cookieAccessError{browser: cookies.Browser, cause: err}
 	}
 	return nil
+}
+
+// Keep the cause for callers without printing yt-dlp's combined output, which
+// can include local paths and unrelated progress messages.
+type cookieAccessError struct {
+	browser string
+	cause   error
+}
+
+func (e *cookieAccessError) Unwrap() error { return e.cause }
+
+func (e *cookieAccessError) Error() string {
+	detail := strings.ToLower(e.cause.Error())
+	missing := "could not find " + e.browser + " cookies database"
+	switch {
+	case errors.Is(e.cause, os.ErrPermission), strings.Contains(detail, "operation not permitted"), strings.Contains(detail, "permission denied"):
+		return "permission denied reading " + e.browser + " data.\nFix: Check your terminal app in System Settings > Privacy & Security > Full Disk Access, then quit and reopen it."
+	case strings.Contains(detail, missing):
+		return missing + ".\nFix: Select a profile with cuescribe setup cookies --browser " + e.browser + ". If macOS blocks access, check Full Disk Access for your terminal."
+	default:
+		return "could not verify YouTube access with " + e.browser + ".\nFix: Retry with --debug for details or run cuescribe setup cookies to change browsers."
+	}
 }
 
 func saveInstallState(cmd *cobra.Command) error {
@@ -969,23 +1004,22 @@ func newDoctorCommand() *cobra.Command {
 	var strict bool
 	var fix bool
 	cmd := &cobra.Command{
-		Use:   "doctor",
-		Short: "Check platform, dependencies, model, config, and cookies",
+		Use:       "doctor [fix]",
+		Short:     "Check platform, dependencies, model, config, and cookies",
+		ValidArgs: []string{"fix"},
+		Args:      cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, paths, err := config.LoadDefault()
 			if err != nil {
 				return err
 			}
 			failures := 0
-			printCheck := func(ok bool, level, name, detail string) {
+			check := func(ok bool, level, name, detail string) {
 				if ok {
 					fmt.Fprintf(cmd.OutOrStdout(), "ok    %s\n", name)
 					return
 				}
 				fmt.Fprintf(cmd.OutOrStdout(), "%-5s %s: %s\n", level, name, detail)
-			}
-			check := func(ok bool, level, name, detail string) {
-				printCheck(ok, level, name, detail)
 				if level == "error" {
 					failures++
 				}
@@ -1007,11 +1041,22 @@ func newDoctorCommand() *cobra.Command {
 			} else {
 				check(false, "warn", "install state", "run cuescribe setup")
 			}
-			cookieFailures, err := runDoctorCookieChecks(cmd.Context(), cmd, cfg, strict, fix, shouldDebug(cmd), printCheck)
-			if err != nil {
-				return err
+			err = validateYouTubeCookieAccess(cmd.Context(), cmd, cfg.Cookies, shouldDebug(cmd))
+			if err != nil && (fix || len(args) == 1) {
+				err = repairCookieConfig(cmd, err, strict)
 			}
-			failures += cookieFailures
+			switch err {
+			case nil:
+				check(true, "ok", "YouTube cookie access", "")
+			case errCookiesDisabled:
+				level := "warn"
+				if strict {
+					level = "error"
+				}
+				check(false, level, "cookies", err.Error())
+			default:
+				check(false, "error", "YouTube cookie access", err.Error())
+			}
 			if failures > 0 {
 				return fmt.Errorf("doctor found %d error(s)", failures)
 			}
@@ -1021,68 +1066,6 @@ func newDoctorCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&strict, "strict", false, "fail when recommended YouTube cookies are disabled or broken")
 	cmd.Flags().BoolVar(&fix, "fix", false, "interactively repair YouTube browser cookie configuration")
 	return cmd
-}
-
-func runDoctorCookieChecks(ctx context.Context, cmd *cobra.Command, cfg config.Config, strict, fix, debug bool, check func(bool, string, string, string)) (int, error) {
-	failures := 0
-	report := func(ok bool, level, name, detail string) {
-		check(ok, level, name, detail)
-		if !ok && level == "error" {
-			failures++
-		}
-	}
-	if !cfg.Cookies.Enabled {
-		if fix {
-			repaired, repairedCfg, err := repairCookieConfig(ctx, cmd)
-			if err != nil {
-				return failures, err
-			}
-			if repaired {
-				cfg.Cookies = repairedCfg.Cookies
-			}
-		}
-		if !cfg.Cookies.Enabled {
-			level := "warn"
-			if strict {
-				level = "error"
-			}
-			report(false, level, "cookies", "disabled; run cuescribe setup cookies --browser chrome --profile Default")
-			return failures, nil
-		}
-	}
-	if cfg.Cookies.Browser == "" {
-		if fix {
-			repaired, repairedCfg, err := repairCookieConfig(ctx, cmd)
-			if err != nil {
-				return failures, err
-			}
-			if repaired {
-				cfg.Cookies = repairedCfg.Cookies
-			}
-		}
-		if cfg.Cookies.Browser == "" {
-			report(false, "error", "cookie config", "browser is required when cookies are enabled")
-			return failures, nil
-		}
-	}
-	if err := validateYouTubeCookieAccess(ctx, cmd, cfg.Cookies, debug); err != nil {
-		if fix {
-			repaired, repairedCfg, repairErr := repairCookieConfig(ctx, cmd)
-			if repairErr != nil {
-				return failures, repairErr
-			}
-			if repaired {
-				cfg.Cookies = repairedCfg.Cookies
-				err = validateYouTubeCookieAccess(ctx, cmd, cfg.Cookies, debug)
-			}
-		}
-		if err != nil {
-			report(false, "error", "YouTube cookie access", "check browser/profile access, or run cuescribe doctor --fix")
-			return failures, nil
-		}
-	}
-	report(true, "ok", "YouTube cookie access", "")
-	return failures, nil
 }
 
 func shouldDebug(cmd *cobra.Command) bool {
@@ -1115,29 +1098,39 @@ func logWriter(opts rootOptions, logFile *os.File, errOut io.Writer) io.Writer {
 	return logFile
 }
 
-func repairCookieConfig(ctx context.Context, cmd *cobra.Command) (bool, config.Config, error) {
+func repairCookieConfig(cmd *cobra.Command, cause error, strict bool) error {
 	if !isInteractiveInput(cmd) {
-		return false, config.Config{}, fmt.Errorf("Error: doctor --fix requires an interactive terminal.\nFix: run cuescribe setup cookies --browser chrome --profile Default")
+		return fmt.Errorf("%w\ndoctor --fix requires an interactive terminal", cause)
 	}
-	fmt.Fprint(cmd.OutOrStdout(), "configure YouTube browser cookies now? [y/N] ")
 	reader := bufio.NewReader(cmd.InOrStdin())
+	out := cmd.OutOrStdout()
+	canDisable := cause != errCookiesDisabled && !strict
+	if cause != errCookiesDisabled {
+		fmt.Fprintf(out, "YouTube cookie access: %s\n", cause)
+	}
+	if canDisable {
+		fmt.Fprintln(out, `Type "disable" to continue without cookies for public videos.`)
+		fmt.Fprint(out, "configure YouTube browser cookies now? [y/N/disable] ")
+	} else {
+		fmt.Fprint(out, "configure YouTube browser cookies now? [y/N] ")
+	}
 	answer, _ := reader.ReadString('\n')
-	answer = strings.TrimSpace(strings.ToLower(answer))
-	if answer != "y" && answer != "yes" {
-		return false, config.Config{}, nil
+	switch strings.ToLower(strings.TrimSpace(answer)) {
+	case "y", "yes":
+		// Setup validates the selected profile before saving it.
+		return runSetupCookies(cmd.Context(), cmd, cookieSetupOptions{Require: true, RepairInput: reader})
+	case "disable":
+		if canDisable {
+			if err := runSetupCookies(cmd.Context(), cmd, cookieSetupOptions{Disable: true}); err != nil {
+				return err
+			}
+			return errCookiesDisabled
+		}
 	}
-	if err := runSetupCookies(ctx, cmd, cookieSetupOptions{
-		Require:       true,
-		Prompt:        true,
-		AssumeConsent: true,
-	}); err != nil {
-		return false, config.Config{}, err
+	if cause == errCookiesDisabled {
+		return cause
 	}
-	cfg, _, err := config.LoadDefault()
-	if err != nil {
-		return false, config.Config{}, err
-	}
-	return true, cfg, nil
+	return errors.New("cookie configuration unchanged")
 }
 
 func newVersionCommand() *cobra.Command {
@@ -1398,14 +1391,18 @@ func (p browserProfile) label() string {
 	return fmt.Sprintf("%s (%s)", p.Name, p.ID)
 }
 
-func promptChromeProfile(cmd *cobra.Command, reader *bufio.Reader) string {
-	return promptChromeProfileFromProfiles(cmd, reader, detectChromeProfiles())
+func promptChromeProfile(cmd *cobra.Command, reader *bufio.Reader) (string, error) {
+	profiles, err := detectChromeProfiles()
+	if err != nil {
+		return "", &cookieAccessError{browser: "chrome", cause: err}
+	}
+	if len(profiles) == 0 {
+		return "", errors.New("no Chrome profiles found.\nFix: Open Chrome and retry, or pass the Profile Path from chrome://version to cuescribe setup cookies --browser chrome --profile PATH.")
+	}
+	return promptChromeProfileFromProfiles(cmd, reader, profiles), nil
 }
 
 func promptChromeProfileFromProfiles(cmd *cobra.Command, reader *bufio.Reader, profiles []browserProfile) string {
-	if len(profiles) == 0 {
-		return promptOptionalProfile(cmd, reader)
-	}
 	if len(profiles) == 1 {
 		fmt.Fprintf(cmd.OutOrStdout(), "chrome profile: %s\n", profiles[0].label())
 		return profiles[0].ID
@@ -1445,27 +1442,33 @@ func promptOptionalProfile(cmd *cobra.Command, reader *bufio.Reader) string {
 	return strings.TrimSpace(selected)
 }
 
-func detectChromeProfiles() []browserProfile {
+func detectChromeProfiles() ([]browserProfile, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	return detectChromeProfilesInHome(home)
 }
 
-func detectChromeProfilesInHome(home string) []browserProfile {
+func detectChromeProfilesInHome(home string) ([]browserProfile, error) {
 	root := filepath.Join(home, "Library", "Application Support", "Google", "Chrome")
-	profiles := chromeProfilesFromLocalState(filepath.Join(root, "Local State"))
+	profiles, err := chromeProfilesFromLocalState(filepath.Join(root, "Local State"))
+	if err != nil {
+		return nil, err
+	}
 	if len(profiles) > 0 {
-		return profiles
+		return profiles, nil
 	}
 	return chromeProfilesFromDirs(root)
 }
 
-func chromeProfilesFromLocalState(path string) []browserProfile {
+func chromeProfilesFromLocalState(path string) ([]browserProfile, error) {
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var state struct {
 		Profile struct {
@@ -1475,7 +1478,7 @@ func chromeProfilesFromLocalState(path string) []browserProfile {
 		} `json:"profile"`
 	}
 	if err := json.Unmarshal(data, &state); err != nil {
-		return nil
+		return nil, nil
 	}
 	var profiles []browserProfile
 	for id, info := range state.Profile.InfoCache {
@@ -1484,13 +1487,16 @@ func chromeProfilesFromLocalState(path string) []browserProfile {
 		}
 	}
 	sortChromeProfiles(profiles)
-	return profiles
+	return profiles, nil
 }
 
-func chromeProfilesFromDirs(root string) []browserProfile {
+func chromeProfilesFromDirs(root string) ([]browserProfile, error) {
 	entries, err := os.ReadDir(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var profiles []browserProfile
 	for _, entry := range entries {
@@ -1499,7 +1505,7 @@ func chromeProfilesFromDirs(root string) []browserProfile {
 		}
 	}
 	sortChromeProfiles(profiles)
-	return profiles
+	return profiles, nil
 }
 
 func sortChromeProfiles(profiles []browserProfile) {
@@ -1530,15 +1536,7 @@ func isChromeProfileID(id string) bool {
 	return id == "Default" || strings.HasPrefix(id, "Profile ")
 }
 
-func isTerminal(file *os.File) bool {
-	info, err := file.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
-}
-
 func isInteractiveInput(cmd *cobra.Command) bool {
 	file, ok := cmd.InOrStdin().(*os.File)
-	if !ok {
-		return false
-	}
-	return isTerminal(file)
+	return ok && term.IsTerminal(int(file.Fd()))
 }
